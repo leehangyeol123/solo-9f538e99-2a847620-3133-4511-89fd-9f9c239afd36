@@ -1,9 +1,77 @@
 # 交付说明：冷库录像字节取回台
 
-- 交付日期：2026-12-05
-- 工作目录：`/workspace`（git 仓库，基线提交 `1b141e9` 为空基线，本次交付全部为新增文件，未提交 git）
+- 交付日期：2026-12-06（第二轮：读片调度修复；首轮 2026-12-05）
+- 工作目录：`/workspace`（git 仓库，基线提交 `a8fa110`，未代为 git commit）
 - 启动方式：`docker compose up --build`，浏览器打开 <http://localhost:8080>
-- 自测入口：`python3 scripts/selftest.py http://localhost:8080`（纯标准库）
+- 自测入口：`python3 scripts/selftest.py http://localhost:8080`（纯标准库，58 项断言）
+
+---
+
+## 0. 本轮修复（2026-12-06）：读片调度
+
+### 0.1 缺陷复现与根因
+
+首轮实现用模块级 `ThreadPoolExecutor(max_workers=32)` + 单一 FIFO 队列跑所有物理读。
+当取回页同时发起 32 个“模拟慢读”（每片注入 1.5s 睡眠）时，32 个工作线程全部被
+睡眠中的慢读占死，内部队列里**后发的无延迟取回**（以及坏片后 XOR 重建所需的
+无延迟补读）只能排在慢读后面，轮到它们时早已超过各自的取回时限，于是出现
+“磁盘其实空闲、无延迟取回却超时失败”的错误现象。
+
+### 0.2 修复设计（`app/engine.py::ReadScheduler`）
+
+用自研的**跨任务优先级读片调度器**替换裸线程池，约束与语义逐条对应需求：
+
+| 需求 | 实现 |
+| --- | --- |
+| 读片工作线程总数不超过 32 | 调度器固定 32 个工作线程；`in_flight` 物理读任何时刻 ≤ 32（自测 F1c 实测） |
+| 慢片还在等、磁盘空闲时，无延迟取回能在自己的时限内校验并下载 | 双队列 + 严格优先级：快速道（无延迟原片读、XOR 补读）绝对优先于慢速道（注入延迟读）；工作线程只在快速道为空时才取慢读 |
+| 慢片占不满线程，给无延迟读/补读留名额 | 慢速道在途另受 `BoundedSemaphore(30)` 约束（`SLOW_INFLIGHT_CAP=32-2`），始终为快速道保留 2 个线程；慢读在取得名额前先排队 |
+| 坏片 XOR 重建所需的无延迟补读也能发出 | 补读走同一调度器（`purpose="repair"`），无延迟即进快速道，慢道占满时仍可即时派发（自测 F2） |
+| 慢片仍按原设定延迟和时限处理 | 延迟仍在 `Archive.read_shard` 的 `time.sleep(delay)` 注入，慢读持着慢速名额睡满原延迟；任务级硬截止不变 |
+| 原片和补读都在“发出”时计次 | 仅当工作线程真正派发、`Job.begin_read` 落账时 `reads_issued += 1`；排队等名额期间不计数 |
+| 等名额时任务到期就撤下这笔读取 | 入队前的慢速名额等待、入队后的队列等待都带截止检查；到期则登记 `withdrawn` 账本（`dispatched_at=None`、不计数），任务 `failed/timeout` |
+| 已发的片迟到只更新账本，超时任务仍不可下载 | 已派发（`assigned`）的读不可强杀，任务到截止即终态化；物理读跑完后 `finish_read` 发现任务已终态，改写为 `late_ignored`；状态机终态幂等 + 下载闸门 409，迟到结果无法翻案 |
+
+关键状态字段：`ReadRequest.assigned`（是否已交给工作线程）、`expired`（编排线程
+在派发前判定作废）；调度结局 `ReadOutcome.kind ∈ {ok, slot_timeout, dropped,
+quota_exhausted, deadline_exceeded, error}`，其中前三种“未发出”结局不占读片次数，
+`deadline_exceeded` 是“已发出但任务先超时”，对应迟到账本。
+
+### 0.3 本轮实测（本机，Python 3.11 + Flask 3.0.3 + gunicorn 23.0.0）
+
+- 引擎单测 **12/12 通过**（新增 5 项）：
+  - `test_fast_retrieval_not_starved_by_32_slow_reads`：32 慢读占满慢道后，
+    后发 6 片无延迟取回在 **<0.5s** 内 ready（旧实现会排到 1.5s 之后超时）。
+  - `test_repair_reads_issue_while_slow_shards_hold_workers`：同负载下坏片
+    重建的 data1/parity 补读即时发出，3 读 1 重建成功。
+  - `test_worker_total_capped_at_32`：洪峰下 `in_flight ≤ 32`、慢道 `≤ 30`。
+  - `test_queued_read_expiring_is_withdrawn_and_not_counted`：单慢道名额下
+    排队慢读 0.15s 到期 → `failed/timeout`、`reads_issued=0`、账本 1 笔 `withdrawn`。
+  - `test_inflight_slow_read_becomes_late_ignored_after_timeout`：已发出慢读
+    超时后迟到 → `late_ignored`，计数不增、状态不翻案。
+- HTTP 端到端自测 **58/58 通过**（新增 F 段 18 项，连续两轮稳定）：
+  F1 慢读洪峰 + 无延迟取回（实测约 **206ms** ready，时限 2s）、
+  F2 洪峰下坏片重建（约 **206ms**，3 读全走快速道）、
+  F3 队列到期撤下/已发超时两条账本路径、F4 32 个慢读最终全部 ready、
+  F5 慢读无误判迟到；`/api/scheduler` 实时返回 32/30/2 的车道账本。
+- 压测：3 波 × 46 任务（每波 40 慢读 + 6 快速读，共 138 个任务）全部 ready，
+  调度器每波都 drain 到 `in_flight=0`、无死锁、无线程泄漏。
+- 页面：取回页表单 `POST /submit` 303 跳任务页；任务页账本新增“用途/车道”列
+  （快速道/慢速道标签）、“到期撤下”指标卡与“到期撤下·未发出”状态标签；
+  服务端首屏快照与 `job.js` 轮询渲染均验证；`node --check` 通过。
+
+### 0.4 本轮改动文件
+
+- `app/engine.py`：删除裸 `ThreadPoolExecutor` 顺序 `_issue_and_wait`，新增
+  `ReadScheduler`/`ReadRequest`/`ReadOutcome`、`Job.add_withdrawn` 与
+  `reads_withdrawn`、`lane` 账本字段；`run_job/_execute/_repair_stripe` 改为
+  接受调度器参数（默认全局单例，测试可注入隔离实例）。
+- `app/main.py`：新增 `GET /api/scheduler`。
+- `app/static/job.js`、`app/templates/partials/job_snapshot.html`：车道列、
+  撤下/迟到标签、到期撤下指标卡。
+- `tests/test_engine.py`：+5 个调度器测试（12 项）。
+- `scripts/selftest.py`：+F 段调度场景（58 项断言）。
+- `README.md`、本文件：说明与实测更新。
 
 ---
 
@@ -72,10 +140,14 @@ pending ──mark_running──▶ running ──全部必需片校验通过 + 
   `reads_issued < max_reads`，随后 seq++、`reads_issued++`、追加 `in_flight` 记录。
 - **时限**：`deadline_mono = monotonic() + time_limit`；每次 `_issue_and_wait`
   先登记计数，再以 `future.result(timeout=remaining)` 等待。超时即 `job.fail("timeout")`。
-- **读线程池**：模块级 `ThreadPoolExecutor(32)` 跑物理读+校验；超时的 Future
-  不取消（睡眠中的读无法强杀），worker 完成后 `Job.finish_read` 发现任务已终态，
-  将记录改写为 `late_ignored` 并保留物理状态（`physical_status`）。
-  `Job.fail/succeed` 对已终态任务幂等，从机制上保证迟到结果不能翻案。
+- **读片调度（第二轮重写，详见第 0 节）**：模块级 ``ReadScheduler`` 维护 32 个
+  工作线程、快速/慢速两条队列与慢速道在途信号量（上限 30，保留 2 个快速线程）。
+  无延迟原片读与 XOR 补读走快速道并严格优先；慢读（注入延迟）走慢速道，持名额
+  睡满原延迟。读取只在真正派发时经 ``begin_read`` 计数；等名额期间到期的请求登记
+  ``withdrawn``（不计数）；超时后不等待已派发的 Future，worker 完成时
+  ``finish_read`` 发现任务已终态，将记录改写为 ``late_ignored`` 并保留物理状态
+  （``physical_status``）。``Job.fail/succeed`` 对已终态任务幂等，从机制上保证
+  迟到结果不能翻案。
 - **重建**：某必需数据片摘要不符时，`_repair_stripe` 依次取得
   同条带 `data(1-k)` 与 `parity`（已读过且校验通过的直接复用，否则发修复读、占额度），
   计算 `missing = other_data XOR parity`，校验重建 SHA-256 == 清单摘要后才放入
@@ -131,6 +203,9 @@ python3 scripts/selftest.py http://127.0.0.1:8080
 ```
 
 ## 4. 实测结果（本沙箱，2026-12-05 18:36–18:50）
+
+> 注：本节为首轮（读片调度修复前）的历史实测，保留留痕；**当前代码的最新
+> 实测数据（12 项单测、58 项 HTTP 断言、慢读洪峰/快速道/撤下场景）见第 0.3 节**。
 
 **环境说明（如实记录）**：该沙箱为 Linux 7.0 x86_64，仅有 `/usr/bin/python3`（3.11.2），
 **没有 docker / podman / nerdctl 二进制，没有 `/var/run/docker.sock`，也没有 sudo/apt**，
@@ -258,11 +333,12 @@ $ python3 scripts/selftest.py http://127.0.0.1:8080
 
 ## 6. 待补项 / 已知限制
 
-1. **Docker Compose 实跑验收待做**：本沙箱无 Docker 运行时，未能执行
-   `docker compose up --build` 与容器内 `scripts/selftest.py`（镜像内未拷自测脚本，
-   可从宿主机对 `localhost:8080` 跑）。建议在有 Docker 的环境执行一次：
+1. **Docker Compose 实跑验收待做**：本沙箱无 Docker 运行时（`docker` 二进制与
+   daemon 均不存在），未能执行 `docker compose up --build`；本轮以与 Dockerfile
+   CMD 完全相同的 gunicorn 参数（gthread / 1 worker / 16 threads）本机实跑完成
+   全部 HTTP 实测。建议在有 Docker 的环境执行一次：
    `docker compose up --build` → `python3 scripts/selftest.py http://localhost:8080`，
-   预期 40/40。Dockerfile 目标 Python 3.12 而本地实测为 3.11；代码全部带
+   预期 58/58。Dockerfile 目标 Python 3.12 而本地实测为 3.11；代码全部带
    `from __future__ import annotations`，依赖版本对 3.12 兼容（Flask 3.0.3 /
    gunicorn 23.0.0 均支持 3.12），但仍应以一次真实镜像构建为准。
 2. **任务状态仅在进程内存**：容器重启任务与结果字节丢失；当前刻意采用单 worker。
@@ -278,9 +354,12 @@ $ python3 scripts/selftest.py http://127.0.0.1:8080
 5. **故障模型较克制**：每任务支持 1 片延迟 + 1 片损坏（可同片）；当前坏片后直接
    走 XOR 重建，没有“原片重读一次”的重试策略，也未模拟两片以上故障
    （代码对修复配料片再坏已有 `unrecoverable` 兜底，但 UI 未提供多故障选择）。
-6. **时限粒度**：截止判定在编排线程的发读/等待点；线程池中的阻塞读不能被强杀，
-   靠“超时终态 + 迟到标记 + 下载闸门”保证语义正确（已实测），但被放弃的读线程
-   会占用池容量直到物理读结束；高并发下可给读池做有界队列与每任务隔离。
+6. **时限粒度与调度（第二轮已大幅收敛）**：截止判定在编排线程的发读/排队/等待点；
+   工作线程中的阻塞读不能被强杀，靠“超时终态 + 迟到标记 + 下载闸门”保证语义正确。
+   第二轮已把裸 FIFO 线程池换成快慢道优先级调度器：慢读在途封顶 30、快速道常驻
+   2 个名额，等名额到期的读按 `withdrawn` 撤下且不计数（见第 0 节）。仍存在的
+   限制：被放弃的**已发出**读线程会占着工作线程直到物理读结束（慢读最长为注入
+   延迟上限 30s）；若要进一步隔离，可做每任务并发上限或把故障注入改为可中断睡眠。
 7. **前端未做真实浏览器自动化截图**：JS 通过语法检查，页面壳、API、轮询数据结构
    经 HTTP 链路验证；建议人工在浏览器点一遍四个预设并观察任务页动画/表格。
 8. 可选增强：增加 Prometheus 指标（实发读片数、超时/配额失败计数、重建次数）、

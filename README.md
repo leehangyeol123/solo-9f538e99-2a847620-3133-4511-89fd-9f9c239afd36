@@ -7,6 +7,13 @@ Flask 网页支持填写字节区间、取回时限、读片次数上限，并�
 坏片可在额度内用 XOR 重建（重建片同样验摘要），时限内取齐才能下载，
 迟到的片不能让已失败的请求恢复可下载。
 
+读片由跨任务共享的**优先级调度器**（共 32 个工作线程）执行：无延迟原片读与
+XOR 补读走快速道、注入延迟的慢读走慢速道；慢速道在途上限 30，始终为快速道
+保留 2 个线程，因此即使 32 个慢读同时占满磁盘，后发的无延迟取回与坏片补读
+也不会被堵在 FIFO 队列里超时。等名额期间任务到期的读取会被撤下
+（未发出、不占次数，账本记 `withdrawn`）；已发出的读若迟到只更新账本
+（`late_ignored`），超时任务仍不可下载。
+
 ## 一条命令启动（Docker Compose）
 
 ```bash
@@ -34,8 +41,8 @@ python3 -m gunicorn --worker-class gthread --workers 1 --threads 16 \
     --bind 127.0.0.1:8080 app.main:app
 # 或开发模式：python3 -m app.main （默认 8000 端口）
 
-python3 -m unittest discover -s tests -v              # 引擎单测（7 项）
-python3 scripts/selftest.py http://127.0.0.1:8080     # HTTP 全链路自测（40 项断言）
+python3 -m unittest discover -s tests -v              # 引擎单测（12 项，含调度器隔离/洪峰/撤下/迟到）
+python3 scripts/selftest.py http://127.0.0.1:8080     # HTTP 全链路自测（58 项断言，含 F 调度场景）
 ```
 
 ## 主要接口
@@ -47,8 +54,9 @@ python3 scripts/selftest.py http://127.0.0.1:8080     # HTTP 全链路自测（4
 | POST | `/submit` | 表单提交，303 跳转任务页 |
 | POST | `/api/jobs` | JSON 创建任务 `{start,end,time_limit,max_reads,delay_ref,delay_ms,corrupt_ref}` |
 | GET | `/jobs/<id>` | 任务状态页（轮询渲染） |
-| GET | `/api/jobs/<id>` | 任务 JSON：状态、读片账本、重建记录、计数、用时、结果摘要 |
+| GET | `/api/jobs/<id>` | 任务 JSON：状态、读片账本（含车道/撤下/迟到）、重建记录、计数、用时、结果摘要 |
 | GET | `/jobs/<id>/download` | 仅 `ready` 可下载，否则 409 |
+| GET | `/api/scheduler` | 读片调度器实时账本：32 线程、慢道在途上限 30、在途/排队/累计派发与撤下 |
 | GET | `/api/archive` / `/api/health` | 归档几何与摘要 / 健康检查 |
 
 ## 目录
@@ -57,13 +65,14 @@ python3 scripts/selftest.py http://127.0.0.1:8080     # HTTP 全链路自测（4
 app/
   archive_builder.py   确定性生成样例录像 + 条带 + XOR 校验片 + manifest 摘要
   storage.py            归档只读访问、片定位、故障注入读、SHA-256 校验
-  engine.py             参数校验、Job/JobStore、取回编排、时限/额度/重建/迟到语义
+  engine.py             参数校验、Job/JobStore、优先级读片调度器（32 线程/快慢道）、
+                        取回编排、时限/额度/重建/撤下/迟到语义
   main.py               Flask 路由与页面
   templates/ static/     中文取回页、任务页、摘要页与轮询脚本
 scripts/
   build_archive.py      归档生成 CLI
-  selftest.py           HTTP 端到端自测（40 断言）
-tests/test_engine.py    引擎级单测（7 项）
+  selftest.py           HTTP 端到端自测（58 断言，含慢读洪峰/快速道/补读/撤下）
+tests/test_engine.py    引擎级单测（12 项）
 Dockerfile docker-compose.yml requirements.txt
 DELIVERY.md             实现说明 / 实测结果 / 待补项（交付核对文档）
 ```

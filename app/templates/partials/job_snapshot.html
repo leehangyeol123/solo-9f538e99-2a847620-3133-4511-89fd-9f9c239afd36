@@ -38,6 +38,8 @@
     <div class="m-sub">{{ '已终态' if j.status in ('ready','failed') else '计时中…' }}</div></div>
   <div class="metric"><div class="m-label">迟到片</div><div class="m-value" style="color:{{ 'var(--warn)' if j.reads_late_ignored else 'inherit' }}">{{ j.reads_late_ignored }}</div>
     <div class="m-sub">终态后到达，已忽略</div></div>
+  <div class="metric"><div class="m-label">到期撤下</div><div class="m-value" style="color:{{ 'var(--warn)' if j.reads_withdrawn else 'inherit' }}">{{ j.reads_withdrawn }}</div>
+    <div class="m-sub">等名额时到期，未发出不计数</div></div>
 </div>
 
 <div class="card">
@@ -54,17 +56,22 @@
   </div>
 </div>
 
-<div class="section-title"><h3>实发读片账本（{{ j.reads_issued }} 次）</h3></div>
+<div class="section-title"><h3>实发读片账本（{{ j.reads_issued }} 次发出{% if j.reads_withdrawn %}，{{ j.reads_withdrawn }} 笔撤下{% endif %}）</h3></div>
 <div class="card"><div class="table-wrap"><table class="table">
-  <thead><tr><th>#</th><th>片</th><th>用途</th><th>状态</th><th>耗时</th><th>摘要</th><th>SHA-256</th><th>备注</th></tr></thead>
+  <thead><tr><th>#</th><th>片</th><th>用途/车道</th><th>状态</th><th>耗时</th><th>摘要</th><th>SHA-256</th><th>备注</th></tr></thead>
   <tbody>
   {% for r in j.records %}
     <tr>
       <td class="num">{{ r.seq }}</td>
       <td><code>{{ r.ref }}</code><br><span class="muted small">{{ r.role_cn }}</span></td>
-      <td>{{ '修复读取' if r.purpose == 'repair' else '原片读取' }}</td>
+      <td>{{ '修复读取' if r.purpose == 'repair' else '原片读取' }}<br>
+        {% if r.status == 'withdrawn' %}<span class="muted">—</span>
+        {% elif r.lane == 'slow' %}<span class="tag tag-warn">慢速道</span>
+        {% else %}<span class="tag tag-info">快速道</span>{% endif %}
+      </td>
       <td>
         {% if r.late_ignored or r.status == 'late_ignored' %}<span class="tag tag-late">迟到·已丢弃</span>
+        {% elif r.status == 'withdrawn' %}<span class="tag tag-warn">到期撤下·未发出</span>
         {% elif r.status == 'ok' %}<span class="tag tag-ok">{{ '摘要通过' if r.digest_ok else '摘要不符' }}</span>
         {% elif r.status == 'digest_mismatch' %}<span class="tag tag-bad">摘要不符（坏片）</span>
         {% elif r.status == 'error' %}<span class="tag tag-bad">读取错误</span>

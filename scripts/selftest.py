@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """冷库取回台端到端自测（仅用 Python 标准库）。
 
-覆盖交付要求的三类核心场景 + 迟到片语义：
+覆盖交付要求的核心场景 + 迟到片语义 + 读片调度修复：
 
   A. 跨条带读取：区间跨越 4 个条带、恰好 6 个数据片，全部原片摘要通过，
      下载字节与任务结果摘要一致（引擎同时与只读原片区间比对）。
@@ -12,6 +12,13 @@
   D. 时限 + 迟到片：条带 7 data0 延迟 2s、时限 1s -> failed/timeout；
      等迟到读回填后，任务仍 failed、下载仍 409、读片数不再增加。
   E. 参数校验：非法区间 POST /api/jobs 返回 400。
+  F. 读片调度修复（本版重点）：
+     F1 32 个模拟慢读同时占满慢车道（每片 1.5s 延迟），后发的无延迟
+        取回仍在自己的短时限内 ready（快速道保留 2 个工作线程）。
+     F2 同样负载下，坏片重建所需的无延迟补读（data1/parity）也能即时发出。
+     F3 慢读在队列里等名额期间任务到期：该读未发出、reads_issued 不增加，
+        账本留 withdrawn 记录，任务 failed/timeout 且下载 409。
+     F4 调度器在途物理读任何时刻不超过 32，慢车道在途不超过 30。
 
 用法：
     python3 scripts/selftest.py [BASE_URL]
@@ -23,6 +30,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -302,6 +310,190 @@ def main() -> int:
     check("E4 非法片标识 -> 400", status == 400, f"status={status} body={bad}")
     status, _h, _b = http_request("GET", "/api/jobs/does-not-exist")
     check("E5 未知任务 -> 404", status == 404, f"status={status}")
+
+    # ---- F. 读片调度修复（慢读重叠 / 坏片补读 / 超时撤下 / 线程上限）----
+    print("\n[F] 读片调度：32 慢读占满慢车道，后发无延迟取回与坏片补读")
+    status, sched0 = json_request("GET", "/api/scheduler")
+    check("F0 调度器基线：32 线程 / 慢道在途上限 30 / 快速道保留 2",
+          status == 200 and sched0["scheduler"]["max_workers"] == 32
+          and sched0["scheduler"]["slow_inflight_cap"] == 30
+          and sched0["scheduler"]["fast_lane_reserve"] == 2,
+          f"body={sched0}")
+
+    # 32 个慢读任务：每个任务唯一原片带 1500ms 延迟，时限放宽到 20s，
+    # 让它们稳定占住 30 个慢道在途名额（另 2 个名额预留给快速道）。
+    slow_delay_ms = 1500
+    slow_jobs: list[dict[str, Any]] = []
+    slow_errors: list[str] = []
+
+    def submit_slow(i: int) -> None:
+        stripe = i % N
+        ref = f"{stripe}:data0"
+        try:
+            jid = create_job({
+                "start": stripe * S, "end": stripe * S + K,
+                "time_limit": 20, "max_reads": 4,
+                "delay_ref": ref, "delay_ms": slow_delay_ms,
+            })
+            slow_jobs.append({"job_id": jid, "ref": ref, "stripe": stripe})
+        except Exception as exc:  # noqa: BLE001
+            slow_errors.append(str(exc))
+
+    t_flood = time.monotonic()
+    threads = [threading.Thread(target=submit_slow, args=(i,)) for i in range(32)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=15)
+    check("F1a 32 个慢读任务全部创建成功", not slow_errors and len(slow_jobs) == 32,
+          f"created={len(slow_jobs)} errors={slow_errors}")
+
+    # 等慢读把慢车道在途名额占满（>=30），并采样确认线程上限。
+    cap_deadline = time.monotonic() + 5
+    max_inflight = 0
+    max_slow = 0
+    saw_cap = False
+    while time.monotonic() < cap_deadline:
+        status, st_resp = json_request("GET", "/api/scheduler")
+        st = st_resp["scheduler"]
+        max_inflight = max(max_inflight, st["in_flight"])
+        max_slow = max(max_slow, st["in_flight_slow"])
+        if st["in_flight_slow"] >= 30:
+            saw_cap = True
+            break
+        time.sleep(0.05)
+    check("F1b 慢读确实占满慢车道（在途慢读 >= 30）", saw_cap,
+          f"max_slow={max_slow} stats={st}")
+
+    # 持续采样几秒：在途物理读绝不超过 32、慢道在途绝不超过 30。
+    sample_end = time.monotonic() + 1.0
+    while time.monotonic() < sample_end:
+        status, st_resp = json_request("GET", "/api/scheduler")
+        st = st_resp["scheduler"]
+        max_inflight = max(max_inflight, st["in_flight"])
+        max_slow = max(max_slow, st["in_flight_slow"])
+        time.sleep(0.05)
+    check("F1c 读片工作线程总数始终 <= 32 且慢道在途 <= 30",
+          max_inflight <= 32 and max_slow <= 30,
+          f"max_inflight={max_inflight} max_slow={max_slow}")
+
+    # F1 后发的无延迟取回：跨 4 条带 6 片，时限 2s（远小于慢读剩余等待）。
+    f1_start, f1_end = K, 3 * S + K
+    t_f1 = time.monotonic()
+    jid_f1 = create_job({
+        "start": f1_start, "end": f1_end,
+        "time_limit": 2, "max_reads": 12,
+    })
+    job_f1 = wait_job(jid_f1, timeout_s=8)
+    f1_wall = time.monotonic() - t_f1
+    check("F1d 慢读占满期间后发的无延迟取回仍 ready",
+          job_f1["status"] == "ready",
+          f"status={job_f1['status']} reason={job_f1.get('reason')} msg={job_f1.get('message')}")
+    check("F1e 无延迟取回在自身时限内完成（实测 < 0.8s，未被慢读阻塞）",
+          f1_wall < 0.8 and job_f1["elapsed_ms"] < 800,
+          f"wall={f1_wall:.3f}s elapsed_ms={job_f1['elapsed_ms']}")
+    check("F1f 实发 6 读、无撤下、无迟到",
+          job_f1["reads_issued"] == 6 and job_f1["reads_withdrawn"] == 0
+          and job_f1["reads_late_ignored"] == 0,
+          f"issued={job_f1['reads_issued']} withdrawn={job_f1['reads_withdrawn']}")
+    res_f1 = job_f1.get("result") or {}
+    check("F1g 快速取回字节与原片区间摘要一致",
+          res_f1.get("match_source") is True and res_f1.get("length") == 6 * K,
+          f"result={res_f1}")
+
+    # F2 同样负载下的坏片重建：补读 data1/parity 走快速道，必须能即时发出。
+    f2_stripe = 2
+    f2_corrupt = f"{f2_stripe}:data0"
+    t_f2 = time.monotonic()
+    jid_f2 = create_job({
+        "start": f2_stripe * S, "end": f2_stripe * S + K,
+        "time_limit": 2, "max_reads": 4,
+        "corrupt_ref": f2_corrupt,
+    })
+    job_f2 = wait_job(jid_f2, timeout_s=8)
+    f2_wall = time.monotonic() - t_f2
+    check("F2a 慢读占满期间坏片重建仍 ready",
+          job_f2["status"] == "ready",
+          f"status={job_f2['status']} reason={job_f2.get('reason')} msg={job_f2.get('message')}")
+    check("F2b 重建在时限内完成（实测 < 0.8s）", f2_wall < 0.8,
+          f"wall={f2_wall:.3f}s elapsed_ms={job_f2['elapsed_ms']}")
+    refs_f2 = [r["ref"] for r in job_f2["records"] if r["status"] != "withdrawn"]
+    check("F2c 实发 3 读且补读为 data1+parity（快速道即时发出）",
+          job_f2["reads_issued"] == 3
+          and refs_f2 == [f2_corrupt, f"{f2_stripe}:data1", f"{f2_stripe}:parity"]
+          and job_f2["reconstruction_count"] == 1,
+          f"issued={job_f2['reads_issued']} refs={refs_f2}")
+    lanes = {r["ref"]: r.get("lane") for r in job_f2["records"]}
+    check("F2d 三片均走快速道（无注入延迟）",
+          all(v == "fast" for v in lanes.values()), f"lanes={lanes}")
+
+    # F3 排队等名额期间到期的慢读：撤下且不计数。
+    # 再发一个慢读（与在途慢读同片配置），给极短时限，它要么在慢道队列里
+    # 等到截止被撤下（withdrawn，issued 不增），要么已发出后超时（late_ignored）。
+    f3_stripe = 3
+    f3_ref = f"{f3_stripe}:data0"
+    jid_f3 = create_job({
+        "start": f3_stripe * S, "end": f3_stripe * S + K,
+        "time_limit": 0.2, "max_reads": 4,
+        "delay_ref": f3_ref, "delay_ms": slow_delay_ms,
+    })
+    job_f3 = wait_job(jid_f3, timeout_s=8)
+    check("F3a 短时限慢读任务 failed/timeout",
+          job_f3["status"] == "failed" and job_f3["reason"] == "timeout",
+          f"status={job_f3['status']} reason={job_f3.get('reason')}")
+    issued_f3 = job_f3["reads_issued"]
+    withdrawn_f3 = job_f3["reads_withdrawn"]
+    late_f3 = job_f3["reads_late_ignored"]
+    # 两种都合法、且与“发出才计数”自洽：
+    #  (a) 名额一直没空出来 -> 队列里到期撤下：issued=0、withdrawn>=1、不计数；
+    #  (b) 200ms 内有名额空出 -> 读已发出后任务到截止：issued>=1，物理读迟到后
+    #      只更新账本（late_ignored），任务仍 failed 不可下载。
+    withdrawn_path = withdrawn_f3 >= 1 and issued_f3 == 0
+    inflight_path = issued_f3 >= 1 and withdrawn_f3 == 0
+    check("F3b 超时账本自洽：队列撤下(issued=0) 或 发出后超时(issued>=1) 二选一",
+          withdrawn_path or inflight_path,
+          f"issued={issued_f3} withdrawn={withdrawn_f3} late={late_f3}")
+    if withdrawn_path:
+        wrecs = [r for r in job_f3["records"] if r["status"] == "withdrawn"]
+        check("F3c 撤下记录未发出、不占次数、备注说明等名额到期",
+              bool(wrecs) and all(r["dispatched_at"] is None and "撤下" in r["note"] for r in wrecs),
+              json.dumps(wrecs, ensure_ascii=False)[:400])
+    else:
+        # 已发出路径：等物理读迟到回填，确认只更新账本、不翻案、不增计数。
+        late_deadline = time.monotonic() + slow_delay_ms / 1000 + 3
+        late_seen = False
+        job_f3_late = job_f3
+        while time.monotonic() < late_deadline:
+            status, job_f3_late = json_request("GET", f"/api/jobs/{jid_f3}")
+            if any(r.get("late_ignored") for r in job_f3_late.get("records", [])):
+                late_seen = True
+                break
+            time.sleep(0.1)
+        check("F3c 已发出的慢读迟到后标记 late_ignored，计数不增、任务仍 failed",
+              late_seen and job_f3_late["reads_issued"] == issued_f3
+              and job_f3_late["status"] == "failed",
+              f"late_seen={late_seen} job={json.dumps(job_f3_late, ensure_ascii=False)[:300]}")
+    dl3_status, dl3_bytes, _h3 = download(jid_f3)
+    check("F3d 超时任务下载闸门 409", dl3_status == 409, f"status={dl3_status}")
+
+    # 等全部慢读任务跑完，确认慢读仍按原 1500ms 延迟正常处理、全部 ready。
+    slow_bad = []
+    slow_late_total = 0
+    for item in slow_jobs:
+        try:
+            j = wait_job(item["job_id"], timeout_s=30)
+        except AssertionError as exc:
+            slow_bad.append(f"{item['job_id']}: {exc}")
+            continue
+        if j["status"] != "ready":
+            slow_bad.append(f"{item['job_id']} -> {j['status']}/{j.get('reason')}")
+        slow_late_total += j["reads_late_ignored"]
+    check("F4 32 个慢读任务最终全部 ready（延迟/时限语义不变）",
+          not slow_bad, f"bad={slow_bad[:3]}")
+    check("F5 慢读账本无迟到误判（在时限内完成的不被标记 late_ignored）",
+          slow_late_total == 0, f"late_total={slow_late_total}")
+    print(f"      慢读洪峰墙钟 {time.monotonic() - t_flood:.1f}s；"
+          f"F1 快速取回 {f1_wall*1000:.0f}ms；F2 重建 {f2_wall*1000:.0f}ms")
 
     # ---- 汇总 ----
     print(f"\n=== 结果：{PASS} 通过 / {FAIL} 失败 ===")

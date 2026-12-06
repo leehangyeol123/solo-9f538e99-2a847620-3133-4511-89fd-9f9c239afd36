@@ -13,7 +13,7 @@ from typing import Any
 from flask import Flask, Response, jsonify, render_template, request, redirect, url_for
 
 from .archive_builder import ensure_archive
-from .engine import JobStore, RetrievalParams, run_job
+from .engine import JobStore, READ_SCHEDULER, RetrievalParams, run_job
 from .storage import ROLE_CN, Archive, ShardRef
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -89,6 +89,11 @@ def create_app(archive_dir: str | Path | None = None) -> Flask:
             parity_rule=archive.manifest.get("parity_rule"),
             shards=sorted(archive.shards.values(), key=lambda m: m["key"]),
         )
+
+    @app.get("/api/scheduler")
+    def api_scheduler() -> Any:
+        """读片调度器实时账本：线程总数、快慢道在途/排队、累计派发与撤下。"""
+        return jsonify(ok=True, scheduler=READ_SCHEDULER.stats())
 
     # ---------- 页面 ----------
     @app.get("/")

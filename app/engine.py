@@ -2,16 +2,23 @@
 
 语义约定（与页面/自测一一对应）：
 
-1. 每次真正发出一片读取，``reads_issued`` 立即 +1（“发出读取就占次数”），
-   无论该片随后成功、摘要不符还是超时未归。
+1. 每次真正**发出**一片读取（取得调度名额、进入物理读线程）时，
+   ``reads_issued`` 立即 +1（“发出读取就占次数”），无论该片随后成功、
+   摘要不符还是超时未归。仍在排队等名额、尚未发出的读取不占次数；
+   若在等到名额前任务时限已到，这笔读取被撤下（``withdrawn`` 账本记录，
+   不增加实发计数）。
 2. 所有原片读取结果都做 SHA-256 摘要校验；摘要不符的片不参与组装，
    转而在额度内用同条带另外两片 XOR 重建；重建片同样必须通过摘要校验。
-3. 全局取回时限为硬截止：编排线程在每次发读前和等待每个 Future 时都检查
-   截止时刻；超时即把任务置为 ``failed/timeout`` 并终态化。
-4. 读取在共享线程池中执行，超时后不再等待该 Future；工作线程完成时若发现
-   任务已终态，会把该次读取标记为 ``late_ignored``（迟到片），
-   但任何迟到结果都不能把 failed 任务翻回 ready——下载接口只认 ready。
-5. 只有请求区间内所有必需数据片都拿到“校验通过的原片或重建片”，
+3. 全局取回时限为硬截止：编排线程在每次发读前、排队等名额时和等待
+   每个读取结果时都检查截止时刻；超时即把任务置为 ``failed/timeout`` 并终态化。
+4. 读片由跨任务共享的优先级调度器（总工作线程 32）执行：
+   无延迟读与 XOR 补读走快速道，延迟（慢）读走慢速道并始终排在快速道之后；
+   慢速道在途上限为 ``MAX_READ_WORKERS - FAST_LANE_RESERVE``，保证至少
+   ``FAST_LANE_RESERVE`` 个工作线程随时可服务快速道，慢片占不满全部线程。
+5. 超时后不再等待该读取；工作线程真正跑完时若发现任务已终态，会把该次
+   读取标记为 ``late_ignored``（迟到片），但任何迟到结果都不能把 failed
+   任务翻回 ready——下载接口只认 ready。
+6. 只有请求区间内所有必需数据片都拿到“校验通过的原片或重建片”，
    且组装结果与只读原片区间逐字节一致，任务才进入 ready。
 """
 from __future__ import annotations
@@ -20,7 +27,7 @@ import logging
 import threading
 import time
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
@@ -29,9 +36,12 @@ from .archive_builder import xor_bytes
 
 logger = logging.getLogger("cold-retrieval.engine")
 
-# 跨任务共享的读盘线程池：被超时放弃的读取仍可在后台跑完，
-# 其完成回调只负责把物理结果记为“迟到”。
-_READ_POOL = ThreadPoolExecutor(max_workers=32, thread_name_prefix="cold-shard-read")
+# 读片工作线程总数（硬上限，跨所有任务共享）。
+MAX_READ_WORKERS = 32
+# 始终为快速道（无延迟原片读、XOR 补读）保留的工作线程数；
+# 慢速道最多占用 MAX_READ_WORKERS - FAST_LANE_RESERVE 个在途名额。
+FAST_LANE_RESERVE = 2
+SLOW_INFLIGHT_CAP = MAX_READ_WORKERS - FAST_LANE_RESERVE
 
 STATUS_PENDING = "pending"
 STATUS_RUNNING = "running"
@@ -67,6 +77,10 @@ class RetrievalParams:
         if self.delay_ref and ref.key == self.delay_ref and self.delay_ms > 0:
             return self.delay_ms / 1000.0
         return 0.0
+
+    def is_slow(self, ref: ShardRef) -> bool:
+        """该片本次读取是否为慢读（带注入延迟）。"""
+        return self.delay_seconds_for(ref) > 0.0
 
     def is_corrupt_target(self, ref: ShardRef) -> bool:
         return bool(self.corrupt_ref and ref.key == self.corrupt_ref)
@@ -257,9 +271,11 @@ class Job:
 
     # ---- 读片账本 ----
     def begin_read(self, ref: ShardRef, purpose: str, delay_ms: int) -> Optional[dict[str, Any]]:
-        """登记一次即将发出的读取并占用一个次数额度。
+        """登记一次**即将真正发出**的读取并占用一个次数额度。
 
-        返回记录；若任务已终态或额度用尽返回 None（调用方据此失败）。
+        仅在调度器把该读派给工作线程（拿到名额、即将物理读）时调用：
+        排队等名额期间不计数。返回记录；若任务已终态或额度用尽返回 None
+        （调用方据此放弃这次派发；额度耗尽由编排线程负责终态化）。
         """
         with self._lock:
             if self.status != STATUS_RUNNING:
@@ -276,6 +292,7 @@ class Job:
                 "role_cn": ROLE_CN.get(ref.role, ref.role),
                 "purpose": purpose,  # primary | repair
                 "delay_ms": delay_ms,
+                "lane": "slow" if delay_ms > 0 else "fast",
                 "status": "in_flight",
                 "duration_ms": None,
                 "sha256": None,
@@ -284,6 +301,39 @@ class Job:
                 "note": "",
                 "dispatched_at": time.time(),
                 "finished_at": None,
+            }
+            self.records.append(record)
+            return dict(record)
+
+    def add_withdrawn(
+        self, ref: ShardRef, purpose: str, delay_ms: int, note: str
+    ) -> Optional[dict[str, Any]]:
+        """登记一笔在排队等名额期间到期、被撤下的读取。
+
+        撤下的读取从未真正发出：**不占 reads_issued 次数**，只在账本留痕。
+        任务已终态时不再追加（编排线程已写入终态原因）。
+        """
+        with self._lock:
+            if self.status != STATUS_RUNNING:
+                return None
+            self._seq += 1
+            record = {
+                "seq": self._seq,
+                "ref": ref.key,
+                "stripe": ref.stripe,
+                "role": ref.role,
+                "role_cn": ROLE_CN.get(ref.role, ref.role),
+                "purpose": purpose,
+                "delay_ms": delay_ms,
+                "lane": "slow" if delay_ms > 0 else "fast",
+                "status": "withdrawn",
+                "duration_ms": None,
+                "sha256": None,
+                "digest_ok": None,
+                "late_ignored": False,
+                "note": note,
+                "dispatched_at": None,
+                "finished_at": time.time(),
             }
             self.records.append(record)
             return dict(record)
@@ -338,6 +388,7 @@ class Job:
                 if r["status"] in ("digest_mismatch", "error")
             )
             late_count = sum(1 for r in records if r["late_ignored"])
+            withdrawn_count = sum(1 for r in records if r["status"] == "withdrawn")
             return {
                 "id": self.id,
                 "status": self.status,
@@ -353,6 +404,7 @@ class Job:
                 "reads_ok": ok_count,
                 "reads_digest_bad": bad_count,
                 "reads_late_ignored": late_count,
+                "reads_withdrawn": withdrawn_count,
                 "reconstruction_count": len(rebuilds),
                 "records": records,
                 "rebuilds": rebuilds,
@@ -383,110 +435,394 @@ class JobStore:
 
 
 @dataclass
+class ReadRequest:
+    """调度器中的一次读片请求。"""
+
+    job: Job
+    archive: Archive
+    ref: ShardRef
+    purpose: str
+    deadline_mono: float
+    slow: bool
+    delay_seconds: float
+    corrupt: bool
+    enqueued_at: float = field(default_factory=time.monotonic)
+    done: threading.Event = field(default_factory=threading.Event)
+    outcome: "Optional[ReadOutcome]" = None
+    # 派发后由工作线程回填的账本 seq；未派发（撤下/丢弃）时为 None。
+    seq: Optional[int] = None
+    # 调度器状态（在 self._cond 锁内读写）：
+    # assigned=True 表示已交给工作线程（可能已 begin_read 计数）；
+    # expired=True 表示编排线程在派发前判定到期/终态，请求作废。
+    assigned: bool = False
+    expired: bool = False
+
+
+@dataclass
 class ReadOutcome:
-    seq: int
+    seq: Optional[int]
     key: str
     data: Optional[bytes]
     ok: bool
     digest: Optional[str]
     error: Optional[str] = None
+    # ok=正常物理读结果（摘要不符也属此类，看 ok 字段）；
+    # slot_timeout=等名额/在队列期间任务时限已到，读取被撤下，未发出不计数；
+    # dropped=派发时任务已终态/已过期，未发出不计数；
+    # quota_exhausted=派发时读片额度已用尽，未发出不计数；
+    # deadline_exceeded=读已发出但任务先到截止，编排线程放弃等待；
+    #   物理读后台跑完后按 late_ignored 落账；error=物理读抛出异常（已落账）。
+    kind: str = "ok"
 
 
-def _read_worker(
-    job: Job,
-    archive: Archive,
-    seq: int,
-    ref: ShardRef,
-    delay_seconds: float,
-    corrupt: bool,
-) -> ReadOutcome:
-    """在线程池中执行的单次物理读 + 摘要校验。"""
-    started = time.monotonic()
-    try:
-        data = archive.read_shard(
-            ref, delay_seconds=delay_seconds, corrupt=corrupt
-        )
-        duration_ms = (time.monotonic() - started) * 1000.0
-        digest = sha256_bytes(data)
-        ok = archive.verify_digest(ref, data)
-        job.finish_read(
-            seq,
-            status="ok" if ok else "digest_mismatch",
-            duration_ms=duration_ms,
-            digest=digest,
-            digest_ok=ok,
-            note="" if ok else "片摘要与清单不符，判定为坏片",
-        )
-        return ReadOutcome(seq=seq, key=ref.key, data=data, ok=ok, digest=digest)
-    except Exception as exc:  # noqa: BLE001 - 任何读异常都要回传为任务失败
-        duration_ms = (time.monotonic() - started) * 1000.0
-        logger.exception("shard read failed: %s", ref.key)
-        job.finish_read(
-            seq,
-            status="error",
-            duration_ms=duration_ms,
-            digest=None,
-            digest_ok=False,
-            note=f"{type(exc).__name__}: {exc}",
-        )
-        return ReadOutcome(seq=seq, key=ref.key, data=None, ok=False, digest=None, error=str(exc))
+# 表示“编排线程不应再等这个结果”的调度结局。
+ABANDON_KINDS = ("slot_timeout", "dropped", "quota_exhausted", "deadline_exceeded")
+# 其中“读取未真正发出、不占次数”的结局。
+UNISSUED_KINDS = ("slot_timeout", "dropped", "quota_exhausted")
 
 
-def _issue_and_wait(
-    job: Job,
-    archive: Archive,
-    ref: ShardRef,
-    purpose: str,
-    deadline_mono: float,
-) -> Optional[ReadOutcome]:
-    """发出一次读（占额度）并在时限内等待结果。
+class ReadScheduler:
+    """跨任务共享的优先级读片调度器。
 
-    返回 None 表示任务已被置为失败（超时/额度/终态），调用方应立即停止。
+    * 共 ``MAX_READ_WORKERS`` 个工作线程，任何时刻物理读在途数不超过该值。
+    * 两条队列：快速道（无延迟原片读、XOR 补读）优先于慢速道（注入延迟的
+      慢读）；只要快速道非空，工作线程不会去取慢速请求。
+    * 慢速道在途数另受 ``SLOW_INFLIGHT_CAP`` 信号量约束，因此即使慢读
+      堆积，也总有 ``FAST_LANE_RESERVE`` 个线程可立即服务快速读。
+    * 每个请求带任务级硬截止：等名额期间到期即撤下（不发出、不计数）；
+      已发出的读不可强杀，跑完后按迟到语义只更新账本。
     """
-    delay_ms = job.params.delay_ms if job.params.delay_ref == ref.key else 0
-    record = job.begin_read(ref, purpose, delay_ms)
-    if record is None:
-        if job.status == STATUS_RUNNING:
-            job.fail(
-                "quota",
-                f"读片次数上限 {job.params.max_reads} 已用尽，无法发出读取 {ref.key}"
-                f"（已实发 {job.reads_issued} 片）",
+
+    def __init__(
+        self,
+        max_workers: int = MAX_READ_WORKERS,
+        slow_cap: int = SLOW_INFLIGHT_CAP,
+    ) -> None:
+        self.max_workers = max_workers
+        self.slow_cap = slow_cap
+        self._cond = threading.Condition()
+        self._fast_q: deque[ReadRequest] = deque()
+        self._slow_q: deque[ReadRequest] = deque()
+        # 慢速道在途名额：慢读必须先取得许可才允许入待派队列。
+        self._slow_permits = threading.BoundedSemaphore(slow_cap)
+        self._in_flight = 0
+        self._in_flight_slow = 0
+        self._dispatched_total = 0
+        self._withdrawn_total = 0
+        self._shutdown = False
+        self._workers: list[threading.Thread] = []
+        for i in range(max_workers):
+            t = threading.Thread(
+                target=self._worker_loop,
+                name=f"cold-shard-read-{i + 1:02d}",
+                daemon=True,
             )
-        return None
+            t.start()
+            self._workers.append(t)
 
-    remaining = deadline_mono - time.monotonic()
-    if remaining <= 0:
-        job.fail(
-            "timeout",
-            f"已超过取回时限 {job.params.time_limit:g} 秒，{ref.key} 的读取未能在时限内发出/返回",
+    # ---- 对外接口 ----
+    def issue(
+        self,
+        job: Job,
+        archive: Archive,
+        ref: ShardRef,
+        purpose: str,
+        deadline_mono: float,
+    ) -> ReadOutcome:
+        """发起一次读片并阻塞等待结局。
+
+        可能的结局：
+          * 正常物理读结果（含摘要不符，``kind='ok'``，看 ``ok`` 字段）；
+          * ``kind='slot_timeout'``：等名额/在队列期间任务时限已到，读取被撤下，
+            未发出、不占读片次数；
+          * ``kind='dropped'``：派发时任务已终态或已过期，未发出、不占次数；
+          * ``kind='quota_exhausted'``：派发时读片额度已用尽，未发出、不占次数；
+          * ``kind='deadline_exceeded'``：读已发出但任务先到截止，放弃等待，
+            物理读迟到后按 late_ignored 落账；
+          * ``kind='error'``：物理读抛出异常（已落账）。
+        """
+        params = job.params
+        delay_seconds = params.delay_seconds_for(ref)
+        slow = delay_seconds > 0.0
+        req = ReadRequest(
+            job=job,
+            archive=archive,
+            ref=ref,
+            purpose=purpose,
+            deadline_mono=deadline_mono,
+            slow=slow,
+            delay_seconds=delay_seconds,
+            corrupt=params.is_corrupt_target(ref),
         )
-        return None
 
-    future: Future[ReadOutcome] = _READ_POOL.submit(
-        _read_worker,
-        job,
-        archive,
-        record["seq"],
-        ref,
-        delay_ms / 1000.0,
-        job.params.is_corrupt_target(ref),
-    )
+        acquired = False
+        if slow:
+            # 慢速道在途名额：在入队前等待，等待期间随时可能被任务截止/终态打断。
+            while job.status == STATUS_RUNNING:
+                wait_remaining = deadline_mono - time.monotonic()
+                if wait_remaining <= 0:
+                    break
+                if self._slow_permits.acquire(timeout=min(0.25, wait_remaining)):
+                    acquired = True
+                    break
+            if not acquired:
+                self._withdraw(req, "慢读名额等待期间任务时限已到，读取未发出即撤下")
+                return self._terminal(req, "slot_timeout")
 
-    try:
-        outcome = future.result(timeout=remaining)
-    except FuturesTimeout:
-        # 不取消底层读：让它跑完，finish_read 会把它记为 late_ignored。
-        job.fail(
-            "timeout",
-            f"等待 {ref.key} 返回超过取回时限；该读取已发出并计入次数，"
-            "迟到结果将被丢弃，请求不可下载",
+        with self._cond:
+            # 入队前再查一次截止（取信号量可能已耗光剩余时间）。
+            if time.monotonic() >= deadline_mono or job.status != STATUS_RUNNING:
+                if acquired:
+                    self._slow_permits.release()
+                self._withdraw(
+                    req,
+                    "读取排队前任务已到时限或已终态，读取未发出即撤下",
+                )
+                return self._terminal(req, "slot_timeout")
+            if slow:
+                self._slow_q.append(req)
+            else:
+                self._fast_q.append(req)
+            self._cond.notify()
+
+        # 已入队：等待派发与物理读，同时守住任务硬截止。
+        while True:
+            if req.done.is_set():
+                break
+            if job.status != STATUS_RUNNING:
+                return self._abandon(req)
+            remaining = deadline_mono - time.monotonic()
+            if remaining <= 0:
+                return self._abandon(req)
+            if req.done.wait(timeout=min(0.25, remaining)):
+                break
+        assert req.outcome is not None
+        return req.outcome
+
+    def stats(self) -> dict[str, Any]:
+        with self._cond:
+            return {
+                "max_workers": self.max_workers,
+                "slow_inflight_cap": self.slow_cap,
+                "fast_lane_reserve": self.max_workers - self.slow_cap,
+                "in_flight": self._in_flight,
+                "in_flight_slow": self._in_flight_slow,
+                "in_flight_fast": self._in_flight - self._in_flight_slow,
+                "queued_fast": len(self._fast_q),
+                "queued_slow": len(self._slow_q),
+                "dispatched_total": self._dispatched_total,
+                "withdrawn_total": self._withdrawn_total,
+            }
+
+    def shutdown(self) -> None:
+        with self._cond:
+            self._shutdown = True
+            self._cond.notify_all()
+
+    # ---- 内部实现 ----
+    def _withdraw(self, req: ReadRequest, note: str) -> None:
+        added = req.job.add_withdrawn(
+            req.ref,
+            req.purpose,
+            req.job.params.delay_ms if req.slow else 0,
+            note,
         )
+        if added is not None:
+            with self._cond:
+                self._withdrawn_total += 1
+        req.outcome = ReadOutcome(
+            seq=None, key=req.ref.key, data=None, ok=False, digest=None, kind="slot_timeout"
+        )
+
+    @staticmethod
+    def _terminal(req: ReadRequest, kind: str) -> ReadOutcome:
+        assert req.outcome is not None or kind != "ok"
+        if req.outcome is None:
+            req.outcome = ReadOutcome(
+                seq=None, key=req.ref.key, data=None, ok=False, digest=None, kind=kind
+            )
+        req.done.set()
+        return req.outcome
+
+    def _pop_next(self) -> Optional[ReadRequest]:
+        """取一个当前可派发的请求；快速道绝对优先。
+
+        被编排线程标记 ``expired``、已过截止或任务已终态的请求就地跳过
+        （慢读同时归还慢速名额）；这些请求的 ``withdrawn`` 账本由编排线程的
+        ``_abandon`` 在标记 expired 时统一登记，工作线程只负责跳过。
+        调用方持有 ``self._cond``。
+        """
+        now = time.monotonic()
+        # 先清快速道（正常情况下快速道几乎不排队，但 32 线程全在途时仍可能短暂入队）。
+        while self._fast_q:
+            req = self._fast_q.popleft()
+            if req.expired or now >= req.deadline_mono or req.job.status != STATUS_RUNNING:
+                continue
+            req.assigned = True
+            return req
+        # 快速道为空才考虑慢速道。
+        while self._slow_q:
+            req = self._slow_q.popleft()
+            if req.expired or now >= req.deadline_mono or req.job.status != STATUS_RUNNING:
+                self._slow_permits.release()  # 该慢读不再占用在途名额
+                continue
+            req.assigned = True
+            return req
         return None
 
-    if outcome.error is not None:
-        job.fail("read_error", f"读取 {ref.key} 失败：{outcome.error}")
-        return None
-    return outcome
+    def _abandon(self, req: ReadRequest) -> ReadOutcome:
+        """编排线程决定不再等待该请求（任务到截止或已被终态化）。
+
+        分两种情况：
+
+        * 请求还在队列里（``not assigned``，从未真正发出）：标记 expired，
+          本方法直接登记 ``withdrawn`` 账本（不计数）并返回 ``slot_timeout``；
+          工作线程出队时若先看到它，只会跳过、由本方法保证账本与 ``done``。
+        * 请求已交给工作线程（``assigned``，读已发出、已计数）：立即返回
+          ``deadline_exceeded`` 让编排线程终态化任务；物理读继续在后台跑完，
+          完成时 ``finish_read`` 发现任务已终态，把该记录改写为
+          ``late_ignored``（迟到片只更新账本，不能翻案）。
+        """
+        with self._cond:
+            assigned = req.assigned
+            if not assigned:
+                req.expired = True
+        if assigned:
+            return ReadOutcome(
+                seq=req.seq,
+                key=req.ref.key,
+                data=None,
+                ok=False,
+                digest=None,
+                kind="deadline_exceeded",
+            )
+
+        # 幂等：工作线程可能已先把该过期请求出队并补登过账本。
+        if req.outcome is not None:
+            return req.outcome
+        note = (
+            "任务已终态，排队中的读取未发出即撤下"
+            if req.job.status != STATUS_RUNNING
+            else "排队等读片名额期间任务时限已到，读取未发出即撤下"
+        )
+        added = req.job.add_withdrawn(
+            req.ref,
+            req.purpose,
+            req.job.params.delay_ms if req.slow else 0,
+            note,
+        )
+        if added is not None:
+            with self._cond:
+                self._withdrawn_total += 1
+        req.outcome = ReadOutcome(
+            seq=None, key=req.ref.key, data=None, ok=False, digest=None,
+            kind="slot_timeout",
+        )
+        req.done.set()
+        return req.outcome
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not self._shutdown:
+                    req = self._pop_next()
+                    if req is not None:
+                        self._in_flight += 1
+                        if req.slow:
+                            self._in_flight_slow += 1
+                        self._dispatched_total += 1
+                        break
+                    self._cond.wait(timeout=0.5)
+                else:
+                    return  # shutdown
+
+            slow_permit_held = req.slow
+            try:
+                self._run_one(req)
+            finally:
+                with self._cond:
+                    self._in_flight -= 1
+                    if req.slow:
+                        self._in_flight_slow -= 1
+                    self._cond.notify_all()
+                if slow_permit_held:
+                    # 物理读结束才归还慢速名额，慢读始终按原设定延迟占位。
+                    self._slow_permits.release()
+
+    def _run_one(self, req: ReadRequest) -> None:
+        job = req.job
+        ref = req.ref
+        # 真正发出前的最后一道闸：
+        # 1) 任务时限（编排线程可能已在等待中把任务终态化）；
+        # 2) 任务状态（终态任务不再发读）；
+        # 3) 读片额度（原子计数；额度耗尽由编排线程终态化任务）。
+        if time.monotonic() >= req.deadline_mono or job.status != STATUS_RUNNING:
+            req.outcome = ReadOutcome(
+                seq=None, key=ref.key, data=None, ok=False, digest=None, kind="dropped"
+            )
+            req.done.set()
+            return
+
+        delay_ms = job.params.delay_ms if job.params.delay_ref == ref.key else 0
+        record = job.begin_read(ref, req.purpose, delay_ms)
+        if record is None:
+            # 没拿到账本额度：任务仍在跑说明是额度耗尽（否则是终态）。
+            kind = "quota_exhausted" if job.status == STATUS_RUNNING else "dropped"
+            req.outcome = ReadOutcome(
+                seq=None, key=ref.key, data=None, ok=False, digest=None, kind=kind
+            )
+            req.done.set()
+            return
+        req.seq = record["seq"]
+
+        started = time.monotonic()
+        try:
+            data = req.archive.read_shard(
+                ref,
+                delay_seconds=req.delay_seconds,
+                corrupt=req.corrupt,
+            )
+            duration_ms = (time.monotonic() - started) * 1000
+            digest = sha256_bytes(data)
+            ok = req.archive.verify_digest(ref, data)
+            job.finish_read(
+                req.seq,
+                status="ok" if ok else "digest_mismatch",
+                duration_ms=duration_ms,
+                digest=digest,
+                digest_ok=ok,
+                note="" if ok else "片摘要与清单不符，判定为坏片",
+            )
+            req.outcome = ReadOutcome(
+                seq=req.seq, key=ref.key, data=data, ok=ok, digest=digest, kind="ok"
+            )
+        except Exception as exc:  # noqa: BLE001 - 任何读异常都要回传为任务失败
+            duration_ms = (time.monotonic() - started) * 1000
+            logger.exception("shard read failed: %s", ref.key)
+            job.finish_read(
+                req.seq,
+                status="error",
+                duration_ms=duration_ms,
+                digest=None,
+                digest_ok=False,
+                note=f"{type(exc).__name__}: {exc}",
+            )
+            req.outcome = ReadOutcome(
+                seq=req.seq,
+                key=ref.key,
+                data=None,
+                ok=False,
+                digest=None,
+                error=str(exc),
+                kind="error",
+            )
+        finally:
+            req.done.set()
+
+
+# 跨任务共享的单例调度器：被超时放弃的读取仍可在后台跑完，
+# 其完成回调只负责把物理结果记为“迟到”。
+READ_SCHEDULER = ReadScheduler()
 
 
 def _repair_stripe(
@@ -496,6 +832,7 @@ def _repair_stripe(
     missing_k: int,
     verified: dict[str, bytes],
     deadline_mono: float,
+    scheduler: "ReadScheduler",
 ) -> Optional[bytes]:
     """用同条带另外两片 XOR 重建缺失的数据片，并校验重建摘要。"""
     missing_ref = ShardRef(plan.stripe, f"data{missing_k}")
@@ -508,8 +845,27 @@ def _repair_stripe(
         if ref.key in verified:
             ingredients[ref.key] = verified[ref.key]
             continue
-        outcome = _issue_and_wait(job, archive, ref, "repair", deadline_mono)
-        if outcome is None:
+        # 补读同样走调度器快速道（除非该补读片本身被配置了延迟），
+        # 慢片占满在途名额时也能立即发出。
+        outcome = scheduler.issue(
+            job, archive, ref, "repair", deadline_mono
+        )
+        if outcome.kind in ABANDON_KINDS:
+            if outcome.kind == "quota_exhausted":
+                job.fail(
+                    "quota",
+                    f"读片次数上限 {job.params.max_reads} 已用尽，无法为重建 "
+                    f"{missing_ref.key} 发出补读 {ref.key}（已实发 {job.reads_issued} 片）",
+                )
+            elif job.status == STATUS_RUNNING:
+                job.fail(
+                    "timeout",
+                    f"重建 {missing_ref.key} 所需补读 {ref.key} 未能在时限内发出/返回，"
+                    "请求不可下载",
+                )
+            return None
+        if outcome.error is not None:
+            job.fail("read_error", f"重建补读 {ref.key} 失败：{outcome.error}")
             return None
         if not outcome.ok or outcome.data is None:
             job.fail(
@@ -553,7 +909,7 @@ def _repair_stripe(
     return rebuilt
 
 
-def _execute(job: Job, archive: Archive) -> None:
+def _execute(job: Job, archive: Archive, scheduler: "ReadScheduler") -> None:
     job.mark_running()
     started_mono = time.monotonic()
     deadline_mono = started_mono + job.params.time_limit
@@ -567,21 +923,45 @@ def _execute(job: Job, archive: Archive) -> None:
             if job.status != STATUS_RUNNING:
                 return
             for need in plan.needs:
+                if job.status != STATUS_RUNNING:
+                    return
                 ref = need.ref
                 key = ref.key
                 if key in verified:
                     continue
 
-                outcome = _issue_and_wait(job, archive, ref, "primary", deadline_mono)
-                if outcome is None:
-                    return  # 失败原因已写入 job
+                outcome = scheduler.issue(
+                    job, archive, ref, "primary", deadline_mono
+                )
+                if outcome.kind in ABANDON_KINDS:
+                    # 读取未能在时限内完成（或未发出）；按原因终态化。
+                    if outcome.kind == "quota_exhausted":
+                        job.fail(
+                            "quota",
+                            f"读片次数上限 {job.params.max_reads} 已用尽，无法发出读取 "
+                            f"{ref.key}（已实发 {job.reads_issued} 片）",
+                        )
+                    elif job.status == STATUS_RUNNING:
+                        job.fail(
+                            "timeout",
+                            f"等待读片名额/返回超过取回时限 {job.params.time_limit:g} 秒，"
+                            f"{ref.key} 未能在时限内完成；已发出的迟到结果将被丢弃，"
+                            "请求不可下载",
+                        )
+                    return
+                if outcome.kind == "error":
+                    job.fail("read_error", f"读取 {ref.key} 失败：{outcome.error}")
+                    return
                 if outcome.ok and outcome.data is not None:
                     verified[key] = outcome.data
                     continue
 
                 # 原片摘要不符（模拟损坏）：走 XOR 重建。
                 missing_k = 0 if ref.role == "data0" else 1
-                rebuilt = _repair_stripe(job, archive, plan, missing_k, verified, deadline_mono)
+                rebuilt = _repair_stripe(
+                    job, archive, plan, missing_k, verified, deadline_mono,
+                    scheduler,
+                )
                 if rebuilt is None:
                     return
                 verified[key] = rebuilt
@@ -626,6 +1006,10 @@ def _execute(job: Job, archive: Archive) -> None:
         job.fail("internal", f"引擎异常：{type(exc).__name__}: {exc}")
 
 
-def run_job(job: Job, archive: Archive) -> None:
+def run_job(
+    job: Job,
+    archive: Archive,
+    scheduler: "Optional[ReadScheduler]" = None,
+) -> None:
     """后台线程入口。"""
-    _execute(job, archive)
+    _execute(job, archive, scheduler or READ_SCHEDULER)

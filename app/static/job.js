@@ -43,6 +43,9 @@
     if (rec.late_ignored || rec.status === "late_ignored") {
       return '<span class="tag tag-late">迟到·已丢弃</span>';
     }
+    if (rec.status === "withdrawn") {
+      return '<span class="tag tag-warn">到期撤下·未发出</span>';
+    }
     switch (rec.status) {
       case "ok":
         return rec.digest_ok ? '<span class="tag tag-ok">摘要通过</span>'
@@ -56,6 +59,12 @@
       default:
         return '<span class="tag">' + esc(rec.status) + "</span>";
     }
+  }
+
+  function laneTag(rec) {
+    if (rec.status === "withdrawn") return '<span class="muted">—</span>';
+    if (rec.lane === "slow") return '<span class="tag tag-warn">慢速道</span>';
+    return '<span class="tag tag-info">快速道</span>';
   }
 
   function renderMetrics(job) {
@@ -75,6 +84,8 @@
                running ? "计时中…" : "已终态") +
         metric("迟到片", '<span class="m-value" style="color:' + (job.reads_late_ignored ? "var(--warn)" : "inherit") + '">' +
                job.reads_late_ignored + "</span>", "终态后到达，已忽略") +
+        metric("到期撤下", '<span class="m-value" style="color:' + ((job.reads_withdrawn || 0) ? "var(--warn)" : "inherit") + '">' +
+               (job.reads_withdrawn || 0) + "</span>", "等名额时到期，未发出不计数") +
       "</div>"
     );
   }
@@ -145,7 +156,7 @@
         "<tr>" +
           '<td class="num">' + r.seq + "</td>" +
           "<td><code>" + esc(r.ref) + "</code><br><span class='muted small'>" + esc(r.role_cn) + "</span></td>" +
-          "<td>" + esc(purpose) + "</td>" +
+          "<td>" + esc(purpose) + "<br>" + laneTag(r) + "</td>" +
           "<td>" + recordStatusTag(r) + "</td>" +
           '<td class="num">' + fmtMs(r.duration_ms) + "</td>" +
           "<td>" + (r.digest_ok === null ? '<span class="muted">—</span>'
@@ -161,9 +172,10 @@
     }
     return (
       '<div class="section-title"><span class="live-dot ' + (isTerminal(job) ? "off" : "") + '"></span>' +
-      "<h3>实发读片账本（" + job.reads_issued + " 次）</h3></div>" +
+      "<h3>实发读片账本（" + job.reads_issued + " 次发出" +
+      ((job.reads_withdrawn || 0) ? "，" + job.reads_withdrawn + " 笔撤下" : "") + "）</h3></div>" +
       '<div class="card"><div class="table-wrap"><table class="table">' +
-      "<thead><tr><th>#</th><th>片</th><th>用途</th><th>状态</th><th>耗时</th>" +
+      "<thead><tr><th>#</th><th>片</th><th>用途/车道</th><th>状态</th><th>耗时</th>" +
       "<th>摘要</th><th>SHA-256</th><th>备注</th></tr></thead>" +
       "<tbody>" + rows + "</tbody></table></div></div>"
     );
